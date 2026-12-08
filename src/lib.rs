@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Python bindings for the [phase.rs](https://github.com/phase-rs/phase) rules engine.
 //!
 //! Load a card database, start a game, list legal actions, and apply one:
