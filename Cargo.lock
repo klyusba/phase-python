@@ -299,8 +299,8 @@ dependencies = [
 
 [[package]]
 name = "phase-ai"
-version = "0.130.0"
-source = "git+https://github.com/phase-rs/phase#47f3647dcab399738473de05af33be821be779e2"
+version = "0.141.0"
+source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
 dependencies = [
  "mimalloc",
  "nom",
@@ -317,8 +317,8 @@ dependencies = [
 
 [[package]]
 name = "phase-ast"
-version = "0.130.0"
-source = "git+https://github.com/phase-rs/phase#47f3647dcab399738473de05af33be821be779e2"
+version = "0.141.0"
+source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
 dependencies = [
  "im",
  "nom",
@@ -332,8 +332,8 @@ dependencies = [
 
 [[package]]
 name = "phase-engine"
-version = "0.130.0"
-source = "git+https://github.com/phase-rs/phase#47f3647dcab399738473de05af33be821be779e2"
+version = "0.141.0"
+source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
 dependencies = [
  "im",
  "indexmap",
@@ -359,8 +359,8 @@ dependencies = [
 
 [[package]]
 name = "phase-parser"
-version = "0.130.0"
-source = "git+https://github.com/phase-rs/phase#47f3647dcab399738473de05af33be821be779e2"
+version = "0.141.0"
+source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
 dependencies = [
  "nom",
  "phase-ast",

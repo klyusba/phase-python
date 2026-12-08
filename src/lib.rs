@@ -29,6 +29,7 @@ use engine::database::synthesis::{
     build_oracle_face_multi as engine_build_oracle_face_multi,
 };
 use engine::database::{CardDatabase, ComboTable};
+use engine::game::coverage::analyze_coverage;
 use engine::game::{
     apply, load_and_hydrate_decks, rehydrate_game_from_card_db, resolve_deck_list, start_game,
     start_game_with_starting_player, DeckList, PlayerDeckList,
@@ -283,6 +284,13 @@ impl Engine {
     /// Number of card faces in the loaded database.
     fn card_count(&self) -> usize {
         self.db.card_count()
+    }
+
+    /// Per-card coverage results for the loaded card database.
+    ///
+    /// Returns `CoverageSummary.cards`: a list of `CardCoverageResult` dicts.
+    fn get_card_coverage<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        to_py(py, &analyze_coverage(&self.db).cards)
     }
 
     /// Start a match and return a live [`Game`].

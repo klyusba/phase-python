@@ -40,56 +40,17 @@ class ActionResult:
         """
 
 @final
-class Engine:
-    """
-    Loaded card database used to create games.
-    """
-    def card_count(self, /) -> int:
-        """
-        Number of card faces in the loaded database.
-        """
-    @staticmethod
-    def from_json(json: str) -> Engine:
-        """
-        Load a `card-data.json` export from a JSON string.
-        """
-    @staticmethod
-    def from_path(path: str |PathLike[str]) -> Engine:
-        """
-        Load a `card-data.json` export from disk.
-        """
-    def load_game(self, /, state: Any) -> Game:
-        """
-        Resume a game from a previously exported state.
-        
-        `state` may be the dict returned by [`Game::state`], a JSON string of
-        that dict, or a WASM `TrustedGameStateEnvelope` (`{"state": ...}`).
-        """
-    def new_game(self, /, player: Any, opponent: Any, *, extra_players: Sequence[Any] |None = None, seed: int = 42, format: str = "Standard", format_config: Any |None = None, match_config: Any |None = None, first_player: int |None = None) -> Game:
-        """
-        Start a match and return a live [`Game`].
-        
-        `player` / `opponent` / `extra_players` may be a list of card names
-        (treated as the main deck) or a dict matching the engine `PlayerDeckList`
-        (`main_deck`, `sideboard`, `commander`, ...).
-        """
-
-@final
 class Agent:
     """
     phase-ai decision maker for a fixed difficulty preset.
-    
-    Construct once and reuse across calls — the internal `AiConfig` is built
-    at init and shared by `choose_action`, `choose_attackers`, and
-    `choose_blockers`.
     """
-    def __init__(self, difficulty: str = "Medium") -> None:
+    def __new__(cls, /, difficulty: str = "Medium") -> Agent:
         """
         Create an agent for `difficulty` (`"VeryEasy"`, `"Easy"`, `"Medium"`,
         `"Hard"`, `"VeryHard"`, `"CEDH"`).
         """
     def __repr__(self, /) -> str: ...
-    def choose_action(self, /, game: Game, actor: int) -> GameAction | None:
+    def choose_action(self, /, game: Game, actor: int) -> GameAction |None:
         """
         Choose an action for `actor` using the phase-ai search / heuristics.
         """
@@ -111,6 +72,47 @@ class Agent:
         """
 
 @final
+class Engine:
+    """
+    Loaded card database used to create games.
+    """
+    def card_count(self, /) -> int:
+        """
+        Number of card faces in the loaded database.
+        """
+    @staticmethod
+    def from_json(json: str) -> Engine:
+        """
+        Load a `card-data.json` export from a JSON string.
+        """
+    @staticmethod
+    def from_path(path: str |PathLike[str]) -> Engine:
+        """
+        Load a `card-data.json` export from disk.
+        """
+    def get_card_coverage(self, /) -> Any:
+        """
+        Per-card coverage results for the loaded card database.
+        
+        Returns `CoverageSummary.cards`: a list of `CardCoverageResult` dicts.
+        """
+    def load_game(self, /, state: Any) -> Game:
+        """
+        Resume a game from a previously exported state.
+        
+        `state` may be the dict returned by [`Game::state`], a JSON string of
+        that dict, or a WASM `TrustedGameStateEnvelope` (`{"state": ...}`).
+        """
+    def new_game(self, /, player: Any, opponent: Any, *, extra_players: Sequence[Any] |None = None, seed: int = 42, format: str = "Standard", format_config: Any |None = None, match_config: Any |None = None, first_player: int |None = None) -> Game:
+        """
+        Start a match and return a live [`Game`].
+        
+        `player` / `opponent` / `extra_players` may be a list of card names
+        (treated as the main deck) or a dict matching the engine `PlayerDeckList`
+        (`main_deck`, `sideboard`, `commander`, ...).
+        """
+
+@final
 class Game:
     """
     A started game: inspect legal actions, apply one, and read state.
@@ -120,8 +122,7 @@ class Game:
         """
         Legal actions for the player currently expected to act.
         
-        Returns [`GameAction`] objects. Pass one back to [`Game::apply`] with no
-        JSON conversion.
+        Returns [`GameAction`] objects. Pass one back to [`Game::apply`].
         """
     def apply(self, /, actor: int, action: GameAction, *, fast_forward: bool = False) -> tuple[Game, ActionResult]:
         """
@@ -190,10 +191,6 @@ class Game:
 class GameAction:
     """
     An engine `GameAction`. Returned by [`Game::actions`] and accepted by [`Game::apply`].
-    
-    The Rust value is held natively — listing and applying actions does not
-    serialize through JSON. Use [`GameAction::to_dict`] only when you need the
-    tagged JSON shape.
     """
     @property
     def __dict__(self, /) -> dict:
@@ -226,7 +223,7 @@ class GameAction:
         """
     def to_dict(self, /) -> Any:
         """
-        Tagged JSON dict. Prefer passing this object to [`Game::apply`] instead.
+        Tagged JSON dict.
         """
 
 def build_oracle_face(mtgjson: Any, oracle_id: str |None) -> Any:
