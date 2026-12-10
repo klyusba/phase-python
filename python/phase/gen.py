@@ -3,6 +3,9 @@ import argparse
 import gzip
 import json
 import os
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 
@@ -11,7 +14,10 @@ from phase import build_oracle_face, build_oracle_face_multi
 INPUT_PATH = "AtomicCards.json.gz"
 OUTPUT_PATH = "card-data.json"
 SOURCE_URL = "https://mtgjson.com/api/v5/AtomicCards.json.gz"
-SET_SOURCE_URL = "https://mtgjson.com/api/v5/{set_name}.json.gz"
+SCRYFALL_USER_AGENT = "phase-gen/0.1 (https://github.com/phase-rs/phase)"
+SCRYFALL_SEARCH_URL = "https://api.scryfall.com/cards/search"
+# Scryfall search is limited to ~2 requests/second.
+SCRYFALL_REQUEST_GAP_S = 0.55
 
 MULTI_LAYOUTS = {
     "split",
@@ -24,6 +30,9 @@ MULTI_LAYOUTS = {
     "aftermath",
 }
 
+SUPERTYPES = frozenset(
+    {"Basic", "Legendary", "Snow",}
+)
 
 def legality_score(card: dict) -> int:
     return sum(1 for status in (card.get("legalities") or {}).values() if status.lower() == "legal")
@@ -134,11 +143,156 @@ def process_group(cards: list, result: dict) -> None:
         insert_face(result, face)
 
 
-def resolve_set_input(set_name: str) -> str:
-    for candidate in (f"{set_name}.json.gz", f"{set_name}.json"):
+def parse_type_line(type_line: str | None) -> tuple[list[str], list[str], list[str]]:
+    if not type_line:
+        return [], [], []
+    normalized = type_line.replace("–", "—")
+    if "—" in normalized:
+        left, right = normalized.split("—", 1)
+    else:
+        left, right = normalized, ""
+    types: list[str] = []
+    supertypes: list[str] = []
+    for word in left.split():
+        if word in SUPERTYPES:
+            supertypes.append(word)
+        else:
+            types.append(word)
+    subtypes = right.split() if right.strip() else []
+    return types, subtypes, supertypes
+
+
+def _optional_str(value) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text else None
+
+
+def scryfall_face_to_atomic(
+    card: dict,
+    face: dict,
+    *,
+    side: str | None,
+    face_name: str | None,
+) -> dict:
+    type_line = face.get("type_line") or card.get("type_line")
+    types, subtypes, supertypes = parse_type_line(type_line)
+    colors = face.get("colors")
+    if colors is None:
+        colors = card.get("colors") or []
+    mana_cost = _optional_str(face.get("mana_cost"))
+    if mana_cost is None and side is None:
+        mana_cost = _optional_str(card.get("mana_cost"))
+    keywords = card.get("keywords") or None
+    is_funny = card.get("set_type") == "funny" or card.get("border_color") == "silver"
+
+    return {
+        "name": card.get("name"),
+        "faceName": face_name,
+        "side": side,
+        "manaCost": mana_cost,
+        "manaValue": float(card.get("cmc") or 0.0),
+        "colors": list(colors),
+        "colorIdentity": list(card.get("color_identity") or []),
+        "power": _optional_str(face.get("power", card.get("power") if side is None else None)),
+        "toughness": _optional_str(
+            face.get("toughness", card.get("toughness") if side is None else None)
+        ),
+        "loyalty": _optional_str(face.get("loyalty", card.get("loyalty") if side is None else None)),
+        "defense": _optional_str(face.get("defense", card.get("defense") if side is None else None)),
+        "text": _optional_str(face.get("oracle_text", card.get("oracle_text") if side is None else None)),
+        "layout": card.get("layout") or "normal",
+        "type": type_line,
+        "types": types,
+        "subtypes": subtypes,
+        "supertypes": supertypes,
+        "keywords": list(keywords) if keywords else None,
+        "legalities": dict(card.get("legalities") or {}),
+        "isFunny": is_funny,
+        "identifiers": {
+            "scryfallId": card.get("id"),
+            "scryfallOracleId": card.get("oracle_id"),
+        },
+    }
+
+
+def scryfall_card_to_atomic_faces(card: dict) -> list[dict]:
+    faces = card.get("card_faces") or []
+    if len(faces) >= 2:
+        sides = "abcdefghijklmnopqrstuvwxyz"
+        return [
+            scryfall_face_to_atomic(
+                card,
+                face,
+                side=sides[idx] if idx < len(sides) else str(idx),
+                face_name=face.get("name"),
+            )
+            for idx, face in enumerate(faces)
+        ]
+    return [scryfall_face_to_atomic(card, card, side=None, face_name=None)]
+
+
+def scryfall_get_json(url: str) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": SCRYFALL_USER_AGENT,
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req) as resp:
+        return json.load(resp)
+
+
+def fetch_scryfall_set_cards(set_name: str) -> list[dict]:
+    query = urllib.parse.urlencode(
+        {
+            "q": f"e:{set_name.lower()}",
+            "order": "set",
+        }
+    )
+    url: str | None = f"{SCRYFALL_SEARCH_URL}?{query}"
+    cards: list[dict] = []
+    while url:
+        try:
+            page = scryfall_get_json(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise SystemExit(f"Scryfall found no cards for set {set_name}") from exc
+            raise
+        cards.extend(page.get("data") or [])
+        url = page.get("next_page")
+        if url:
+            time.sleep(SCRYFALL_REQUEST_GAP_S)
+    return cards
+
+
+def resolve_scryfall_set_input(set_name: str) -> str:
+    for candidate in (f"{set_name}.scryfall.json", f"{set_name}.scryfall.json.gz"):
         if os.path.exists(candidate):
             return candidate
-    return f"{set_name}.json.gz"
+    return f"{set_name}.scryfall.json"
+
+
+def ensure_scryfall_set(file_path: str, set_name: str) -> None:
+    if os.path.exists(file_path):
+        return
+    print(f"Downloading set {set_name} from Scryfall -> {file_path}")
+    raw_cards = fetch_scryfall_set_cards(set_name)
+    atomic_faces: list[dict] = []
+    for card in raw_cards:
+        atomic_faces.extend(scryfall_card_to_atomic_faces(card))
+    payload = {"data": {"cards": atomic_faces, "source": "scryfall", "setCode": set_name}}
+    tmp_path = file_path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_path, file_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def ensure_source(file_path: str, source_url: str) -> None:
@@ -173,13 +327,13 @@ def process_cards(file_path: str, output_path: str) -> None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="phase-gen",
-        description="Generate card-data.json from MTGJSON AtomicCards or a single set.",
+        description="Generate card-data.json from MTGJSON AtomicCards or a single Scryfall set.",
     )
     parser.add_argument(
         "-i",
         "--input",
         default=None,
-        help="Path to AtomicCards.json.gz or a set JSON (downloaded from MTGJSON if missing)",
+        help="Path to AtomicCards.json.gz or a set JSON (downloaded if missing)",
     )
     parser.add_argument(
         "-o",
@@ -190,19 +344,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--set",
         dest="set_name",
-        help="MTGJSON set code (e.g. HOB). Downloads https://mtgjson.com/api/v5/{SET}.json.gz "
-        "and reads cards from data.cards",
+        help="Set code (e.g. HOB). Downloads that set from Scryfall and reads cards from data.cards",
     )
     args = parser.parse_args(argv)
     if args.set_name:
         set_name = args.set_name.upper()
-        source_url = SET_SOURCE_URL.format(set_name=set_name)
-        input_path = args.input if args.input is not None else resolve_set_input(set_name)
+        input_path = args.input if args.input is not None else resolve_scryfall_set_input(set_name)
+        ensure_scryfall_set(input_path, set_name)
     else:
-        source_url = SOURCE_URL
         input_path = args.input if args.input is not None else INPUT_PATH
+        ensure_source(input_path, SOURCE_URL)
 
-    ensure_source(input_path, source_url)
     process_cards(input_path, args.output)
 
 
