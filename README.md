@@ -41,6 +41,12 @@ phase-gen -i HOB.json -o card-data.json
 
 A hosted snapshot is available at https://data.phase-rs.dev/card-data.json.
 
+## Check coverage
+
+```bash
+phase-coverage card-data.json
+```
+
 ## Quick start
 
 ```python

@@ -33,6 +33,7 @@ Repository = "https://github.com/klyusba/phase-python"
 
 [project.scripts]
 phase-gen = "phase.gen:main"
+phase-coverage = "phase.coverage:main"
 
 [tool.maturin]
 features = ["extension-module", "experimental-inspect"]
