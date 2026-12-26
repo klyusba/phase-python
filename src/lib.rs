@@ -25,15 +25,19 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use engine::ai_support::{legal_actions, legal_actions_for_viewer};
+use engine::ai_support::{
+    candidate_actions_with_probe, legal_actions, legal_actions_for_viewer, FilterPipeline,
+};
 use engine::database::mtgjson::AtomicCard;
 use engine::database::synthesis::{
     build_oracle_face as engine_build_oracle_face,
     build_oracle_face_multi as engine_build_oracle_face_multi,
 };
 use engine::database::{CardDatabase, ComboTable};
+use engine::game::casting::PriorityCastProbe;
 use engine::game::coverage::analyze_coverage;
 use engine::game::deck_validation::validate_player_deck_for_format;
+use engine::game::layers;
 use engine::game::visibility::filter_state_for_viewer;
 use engine::game::{
     apply, apply_as_current, load_and_hydrate_decks, rehydrate_game_from_card_db,
@@ -292,6 +296,72 @@ fn wrap_actions(actions: Vec<EngineAction>) -> Vec<GameAction> {
         .collect()
 }
 
+fn legal_actions_are_only_pass(state: &GameState) -> bool {
+    matches!(
+        legal_actions(state).as_slice(),
+        [EngineAction::PassPriority]
+    )
+}
+
+fn pass_priority_can_be_unique(waiting_for: &WaitingFor) -> bool {
+    matches!(
+        waiting_for,
+        WaitingFor::Priority { .. }
+            | WaitingFor::ManaPayment { .. }
+            | WaitingFor::ManaAbilityManaPayment { .. }
+    )
+}
+
+fn only_pass_on_priority(state: &GameState, player: PlayerId) -> bool {
+    if state.payment_transaction.is_some() {
+        return legal_actions_are_only_pass(state);
+    }
+
+    let probe = if state.layers_dirty.is_dirty() {
+        let mut flushed = state.clone();
+        layers::flush_layers(&mut flushed);
+        PriorityCastProbe::from_flushed_state(flushed, player)
+    } else {
+        PriorityCastProbe::new(state, player)
+    };
+    let prepared = probe.state();
+    let pipeline = FilterPipeline::default_pipeline();
+    let mut pass_count = 0usize;
+    for candidate in candidate_actions_with_probe(prepared, Some(&probe)) {
+        if candidate.action.is_mana_ability() {
+            continue;
+        }
+        if !pipeline.accepts_with_probe(prepared, &candidate, Some(&probe)) {
+            continue;
+        }
+        if matches!(candidate.action, EngineAction::PassPriority) {
+            pass_count += 1;
+            if pass_count > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    pass_count == 1
+}
+
+/// Whether `PassPriority` is the only legal action in `state`.
+///
+/// Matches `legal_actions(state) == [PassPriority]`, including the two-pass
+/// Two-Headed Giant case. Non-priority prompts return immediately unless they
+/// can offer `PassPriority` to finish a mana payment. Priority windows stop as
+/// soon as any other legal action is found.
+fn only_pass_is_legal(state: &GameState) -> bool {
+    if !pass_priority_can_be_unique(&state.waiting_for) {
+        return false;
+    }
+    match state.waiting_for {
+        WaitingFor::Priority { player } => only_pass_on_priority(state, player),
+        _ => legal_actions_are_only_pass(state),
+    }
+}
+
 fn finish_apply(
     mut state: Box<GameState>,
     mut result: EngineActionResult,
@@ -300,8 +370,7 @@ fn finish_apply(
     let mut fast_forwarded = 0;
     if fast_forward {
         loop {
-            let actions = legal_actions(&state);
-            if actions.len() != 1 || !matches!(actions[0], EngineAction::PassPriority) {
+            if !only_pass_is_legal(&state) {
                 break;
             }
 
@@ -1336,5 +1405,44 @@ mod tests {
         assert_eq!(unique.len(), actions.len());
         assert_eq!(acting_seats(&state), vec![0, 1]);
         assert!(!game_is_over(&state));
+    }
+
+    #[test]
+    fn only_pass_is_legal_matches_legal_actions() {
+        let db = forest_db();
+        let mut state = start_match(
+            &db,
+            sixty_forests(),
+            sixty_forests(),
+            Vec::new(),
+            1,
+            FormatConfig::standard(),
+            MatchConfig::default(),
+            Some(0),
+            true,
+        )
+        .expect("forest game starts");
+
+        for _ in 0..80 {
+            let expected = matches!(
+                legal_actions(&state).as_slice(),
+                [EngineAction::PassPriority]
+            );
+            assert_eq!(
+                only_pass_is_legal(&state),
+                expected,
+                "helper drifted from legal_actions at {:?}",
+                state.waiting_for
+            );
+            if game_is_over(&state) {
+                break;
+            }
+            let actions = legal_actions(&state);
+            if actions.is_empty() {
+                break;
+            }
+            let actor = state.priority_player;
+            apply(&mut state, actor, actions[0].clone()).expect("first legal action applies");
+        }
     }
 }
