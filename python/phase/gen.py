@@ -47,6 +47,13 @@ def make_entry(face: dict, layout=None, face_index=None) -> dict:
     return entry
 
 
+def attach_legalities(entry: dict, source: dict) -> dict:
+    legalities = source.get("legalities")
+    if legalities and not entry.get("legalities"):
+        entry["legalities"] = dict(legalities)
+    return entry
+
+
 def insert_face(result: dict, entry: dict) -> None:
     key = entry['name'].lower()
     existing = result.get(key)
@@ -110,7 +117,7 @@ def process_group(cards: list, result: dict) -> None:
 
     if len(faces) == 1:
         source = faces[0]
-        face = build_oracle_face(source, oracle_id(source))
+        face = attach_legalities(build_oracle_face(source, oracle_id(source)), source)
         insert_face(result, face)
         return
 
@@ -128,10 +135,13 @@ def process_group(cards: list, result: dict) -> None:
         for idx, face in enumerate([face_a, face_b]):
             insert_face(
                 result,
-                make_entry(
-                    face,
-                    layout=layout_str,
-                    face_index=idx,
+                attach_legalities(
+                    make_entry(
+                        face,
+                        layout=layout_str,
+                        face_index=idx,
+                    ),
+                    faces[idx],
                 ),
             )
         return
@@ -139,7 +149,7 @@ def process_group(cards: list, result: dict) -> None:
     if all(f.get("layout", "normal") not in MULTI_LAYOUTS for f in faces):
         # name collisions
         source = max(faces, key=legality_score)
-        face = build_oracle_face(source, oracle_id(source))
+        face = attach_legalities(build_oracle_face(source, oracle_id(source)), source)
         insert_face(result, face)
 
 
@@ -317,7 +327,7 @@ def process_cards(file_path: str, output_path: str) -> None:
             process_group(cards, result)
         except Exception as exc:
             print(f"Skipping {name}: {exc}")
-            return
+            continue
 
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)

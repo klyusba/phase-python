@@ -50,9 +50,11 @@ class Agent:
         `"Hard"`, `"VeryHard"`, `"CEDH"`).
         """
     def __repr__(self, /) -> str: ...
-    def choose_action(self, /, game: Game, actor: int) -> GameAction |None:
+    def choose_action(self, /, game: Game, actor: int, *, seed: int |None = None) -> GameAction |None:
         """
         Choose an action for `actor` using the phase-ai search / heuristics.
+        
+        `seed` is used only for this choice (default: the game's `rng_seed`).
         """
     def choose_attackers(self, /, game: Game, actor: int) -> list[int]:
         """
@@ -103,13 +105,16 @@ class Engine:
         `state` may be the dict returned by [`Game::state`], a JSON string of
         that dict, or a WASM `TrustedGameStateEnvelope` (`{"state": ...}`).
         """
-    def new_game(self, /, player: Any, opponent: Any, *, extra_players: Sequence[Any] |None = None, seed: int = 42, format: str = "Standard", format_config: Any |None = None, match_config: Any |None = None, first_player: int |None = None) -> Game:
+    def new_game(self, /, player: Any, opponent: Any, *, extra_players: Sequence[Any] |None = None, seed: int = 42, format: str = "Standard", format_config: Any |None = None, match_config: Any |None = None, first_player: int |None = None, validate_deck: bool = False) -> Game:
         """
         Start a match and return a live [`Game`].
         
         `player` / `opponent` / `extra_players` may be a list of card names
         (treated as the main deck) or a dict matching the engine `PlayerDeckList`
         (`main_deck`, `sideboard`, `commander`, ...).
+        
+        Unresolved card names always raise `ValueError`. Format deckbuilding
+        rules are not enforced unless `validate_deck=Ture`.
         """
 
 @final
@@ -118,11 +123,19 @@ class Game:
     A started game: inspect legal actions, apply one, and read state.
     """
     def __repr__(self, /) -> str: ...
-    def actions(self, /) -> list[GameAction]:
+    def acting_seats(self, /) -> list[int]:
         """
-        Legal actions for the player currently expected to act.
+        Seats currently authorized to submit an action.
+        """
+    def actions(self, /, seat: int |None = None, *, include_mana: bool = False) -> list[GameAction]:
+        """
+        Legal actions for the current decision.
         
-        Returns [`GameAction`] objects. Pass one back to [`Game::apply`].
+        When `seat` is omitted, returns the engine's flat action list for the
+        current prompt, with duplicate simultaneous-decision entries removed.
+        Pass `seat` to get that viewer's legal actions, which is required when
+        more than one seat may act. Mana abilities are omitted unless
+        `include_mana=True`.
         """
     def apply(self, /, actor: int, action: GameAction, *, fast_forward: bool = False) -> tuple[Game, ActionResult]:
         """
@@ -134,9 +147,20 @@ class Game:
         `action` should be a [`GameAction`] from [`Game::actions`] (or
         [`GameAction::from_dict`]).
         """
+    def apply_current(self, /, action: GameAction, *, fast_forward: bool = False) -> tuple[Game, ActionResult]:
+        """
+        Apply `action` as the single currently authorized seat.
+        
+        Raises `ValueError` when the game is over or more than one seat may act.
+        Use [`Game::apply`] with an explicit seat for simultaneous decisions.
+        """
     def battlefield(self, /) -> Any:
         """
-        Objects currently on the battlefield.
+        Trusted battlefield objects, including identities hidden from a seat.
+        """
+    def clone(self, /) -> Game:
+        """
+        Independent clone of this game. Prefer this over `state()` / `load_game`.
         """
     def exile(self, /) -> Any:
         """
@@ -148,11 +172,22 @@ class Game:
         """
     def hand(self, /, seat: int) -> Any:
         """
-        Objects in `seat`'s hand.
+        Trusted objects in `seat`'s hand, including an opponent's hidden cards.
+        """
+    def is_over(self, /) -> bool:
+        """
+        Whether the match has a winner or reached `GameOver`.
         """
     def object(self, /, object_id: int) -> Any:
         """
-        Look up one game object by its numeric object ID.
+        Trusted lookup of one game object by numeric ID, including hidden zones.
+        """
+    def observation(self, /, seat: int) -> Any:
+        """
+        Seat-filtered observation for training and play.
+        
+        Hidden zones the seat cannot see are redacted. The trusted accessors
+        (`state`, `player`, `hand`, `object`) still expose the full game.
         """
     @property
     def phase(self, /) -> str:
@@ -161,7 +196,10 @@ class Game:
         """
     def player(self, /, seat: int) -> Any:
         """
-        Public player state for `seat`.
+        Trusted player state for `seat`, including hidden hand and library order.
+        
+        This is an omniscient debug accessor. Training code should use
+        [`Game::observation`].
         """
     def priority_player(self, /) -> int:
         """
@@ -175,6 +213,8 @@ class Game:
         """
         Full persisted `GameState` as a Python dict (same serde shape as WASM export).
         
+        This snapshot is trusted and omniscient: it includes hidden zones and
+        library order. Use [`Game::observation`] for a seat-legal view.
         Pass the result to [`Engine::load_game`] to resume from this snapshot.
         """
     @property
@@ -185,6 +225,10 @@ class Game:
     def waiting_for(self, /) -> Any:
         """
         Current `waiting_for` prompt.
+        """
+    def winner(self, /) -> int |None:
+        """
+        Winning seat, or `None` if the game is unfinished or a draw.
         """
 
 @final
@@ -201,6 +245,7 @@ class GameAction:
     def __dir__(self, /) -> list[str]: ...
     def __eq__(self, other: object, /) -> bool: ...
     def __getattr__(self, name: str, /) -> Any: ...
+    def __hash__(self, /) -> int: ...
     def __repr__(self, /) -> str: ...
     @property
     def data(self, /) -> Any:

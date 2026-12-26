@@ -299,8 +299,8 @@ dependencies = [
 
 [[package]]
 name = "phase-ai"
-version = "0.141.0"
-source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
+version = "0.151.0"
+source = "git+https://github.com/phase-rs/phase?rev=69cfd9914aed293c23dab2c53a2c53d10286fc69#69cfd9914aed293c23dab2c53a2c53d10286fc69"
 dependencies = [
  "mimalloc",
  "nom",
@@ -317,8 +317,8 @@ dependencies = [
 
 [[package]]
 name = "phase-ast"
-version = "0.141.0"
-source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
+version = "0.151.0"
+source = "git+https://github.com/phase-rs/phase?rev=69cfd9914aed293c23dab2c53a2c53d10286fc69#69cfd9914aed293c23dab2c53a2c53d10286fc69"
 dependencies = [
  "im",
  "nom",
@@ -332,8 +332,8 @@ dependencies = [
 
 [[package]]
 name = "phase-engine"
-version = "0.141.0"
-source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
+version = "0.151.0"
+source = "git+https://github.com/phase-rs/phase?rev=69cfd9914aed293c23dab2c53a2c53d10286fc69#69cfd9914aed293c23dab2c53a2c53d10286fc69"
 dependencies = [
  "im",
  "indexmap",
@@ -359,8 +359,8 @@ dependencies = [
 
 [[package]]
 name = "phase-parser"
-version = "0.141.0"
-source = "git+https://github.com/phase-rs/phase#756c221592646caf3a8a5e6cfa35e08e81b29180"
+version = "0.151.0"
+source = "git+https://github.com/phase-rs/phase?rev=69cfd9914aed293c23dab2c53a2c53d10286fc69#69cfd9914aed293c23dab2c53a2c53d10286fc69"
 dependencies = [
  "nom",
  "phase-ast",
@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "pyo3"
 version = "0.29.2"
-source = "git+https://github.com/pyo3/pyo3#6852a73467c374e0e2651e778a15afe4f9eafb9f"
+source = "git+https://github.com/pyo3/pyo3?rev=6852a73467c374e0e2651e778a15afe4f9eafb9f#6852a73467c374e0e2651e778a15afe4f9eafb9f"
 dependencies = [
  "libc",
  "once_cell",
@@ -418,7 +418,7 @@ dependencies = [
 [[package]]
 name = "pyo3-build-config"
 version = "0.29.2"
-source = "git+https://github.com/pyo3/pyo3#6852a73467c374e0e2651e778a15afe4f9eafb9f"
+source = "git+https://github.com/pyo3/pyo3?rev=6852a73467c374e0e2651e778a15afe4f9eafb9f#6852a73467c374e0e2651e778a15afe4f9eafb9f"
 dependencies = [
  "target-lexicon",
 ]
@@ -426,7 +426,7 @@ dependencies = [
 [[package]]
 name = "pyo3-ffi"
 version = "0.29.2"
-source = "git+https://github.com/pyo3/pyo3#6852a73467c374e0e2651e778a15afe4f9eafb9f"
+source = "git+https://github.com/pyo3/pyo3?rev=6852a73467c374e0e2651e778a15afe4f9eafb9f#6852a73467c374e0e2651e778a15afe4f9eafb9f"
 dependencies = [
  "libc",
  "pyo3-build-config",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "pyo3-macros"
 version = "0.29.2"
-source = "git+https://github.com/pyo3/pyo3#6852a73467c374e0e2651e778a15afe4f9eafb9f"
+source = "git+https://github.com/pyo3/pyo3?rev=6852a73467c374e0e2651e778a15afe4f9eafb9f#6852a73467c374e0e2651e778a15afe4f9eafb9f"
 dependencies = [
  "proc-macro2",
  "pyo3-macros-backend",
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "pyo3-macros-backend"
 version = "0.29.2"
-source = "git+https://github.com/pyo3/pyo3#6852a73467c374e0e2651e778a15afe4f9eafb9f"
+source = "git+https://github.com/pyo3/pyo3?rev=6852a73467c374e0e2651e778a15afe4f9eafb9f#6852a73467c374e0e2651e778a15afe4f9eafb9f"
 dependencies = [
  "heck",
  "proc-macro2",

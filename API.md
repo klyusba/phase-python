@@ -3,19 +3,19 @@
 PyO3 bindings for the [phase.rs](https://github.com/phase-rs/phase) Magic: The Gathering rules engine (`phase-engine`).
 
 ```python
-from phase import Engine, Game, GameAction
+from phase import Engine, Game, GameAction, Agent, Env
 ```
 
 ## Install
 
-From PyPI (the distribution name is `phase-rs`; the import remains `phase`):
+From PyPI (the distribution name is `phase-python`; the import remains `phase`):
 
 ```bash
-pip install phase-rs
+pip install phase-python
 phase-gen -o card-data.json
 ```
 
-From a source checkout, requires Rust (the same nightly pin as phase: see `rust-toolchain.toml`) and Python 3.10+.
+From a source checkout, requires Rust (the same nightly pin as phase: see `rust-toolchain.toml`) and Python 3.11+.
 
 ```bash
 uv venv && source .venv/bin/activate
@@ -30,7 +30,7 @@ maturin develop -F experimental-inspect --generate-stubs
 ```python
 from phase import Engine
 
-engine = Engine.from_path("fixtures/forest.json")
+engine = Engine.from_path("tests/fixtures/forest.json")
 game = engine.new_game(
     player=["Forest"] * 60,
     opponent=["Forest"] * 60,
@@ -38,8 +38,9 @@ game = engine.new_game(
     first_player=0,
 )
 
-actions = game.actions()
-game, result = game.apply(0, actions[0])
+seat = game.acting_seats()[0]
+actions = game.actions(seat)
+game, result = game.apply(seat, actions[0])
 
 saved = game.state()
 resumed = engine.load_game(saved)
@@ -61,7 +62,11 @@ Load the same export from a JSON string.
 
 Number of card faces in the loaded database.
 
-### `Engine.new_game(player, opponent, *, extra_players=None, seed=42, format="Standard", format_config=None, match_config=None, first_player=None) -> Game`
+### `Engine.get_card_coverage() -> list[dict]`
+
+Per-card coverage results from the engine analyzer.
+
+### `Engine.new_game(player, opponent, *, extra_players=None, seed=42, format="Standard", format_config=None, match_config=None, first_player=None, validate_deck=True) -> Game`
 
 Start a match: resolve decks against the card database, hydrate libraries, then run `start_game` (or `start_game_with_starting_player` if `first_player` is set).
 
@@ -84,9 +89,7 @@ Start a match: resolve decks against the card database, hydrate libraries, then 
 | `signature_spell` | `[]` |
 | `bracket_tier` | engine default (`Core`) |
 
-Seat 0 is `player`, seat 1 is `opponent`, further seats are `extra_players` (player count is `2 + len(extra_players)`). Names that do not resolve in the card database are skipped; an empty library after load is an error.
-
-Decks are validated for the chosen format unless the format supplies a fixed deck (Momir).
+Seat 0 is `player`, seat 1 is `opponent`, further seats are `extra_players` (player count is `2 + len(extra_players)`). Unresolved card names raise `ValueError`. Format deckbuilding rules are enforced unless `validate_deck=False`.
 
 **Keyword arguments**
 
@@ -97,8 +100,11 @@ Decks are validated for the chosen format unless the format supplies a fixed dec
 | `format_config` | Optional dict matching engine `FormatConfig` (overrides `format`) |
 | `match_config` | Optional dict matching engine `MatchConfig` |
 | `first_player` | Optional seat index. If set, skip the CR 103.1 die roll and start that player |
+| `validate_deck` | Enforce format deckbuilding rules (default `True`) |
 
 `format` strings are the serde names of `GameFormat`: `Standard`, `Limited`, `Commander`, `Pioneer`, `Modern`, `Premodern`, `Legacy`, `Vintage`, `Historic`, `Timeless`, `Pauper`, `PauperCommander`, `DuelCommander`, `TinyLeaders`, `Oathbreaker`, `Brawl`, `HistoricBrawl`, `FreeForAll`, `TwoHeadedGiant`, `Archenemy`, `Planechase`, `Momir`.
+
+`card-data.json` must include `legalities` for format validation. Current `phase-gen` writes them.
 
 ### `Engine.load_game(state) -> Game`
 
@@ -116,9 +122,19 @@ Use the same (or compatible) card database that produced the snapshot.
 
 A live match. The engine `GameState` is held in Rust; only snapshots and prompts are converted to Python dicts.
 
-### `Game.actions() -> list[GameAction]`
+### Decision boundary
 
-Legal actions for the player currently expected to act. Returns native `GameAction` objects (no JSON). Pass one to `apply`.
+- `game.acting_seats() -> list[int]` — seats that may submit now
+- `game.is_over() -> bool`
+- `game.winner() -> int | None`
+- `game.clone() -> Game` — independent copy; prefer this over save/restore
+- `game.observation(seat) -> dict` — viewer-filtered state for that seat
+
+`observation` is the training view. `state()`, `player()`, `hand()`, and `object()` remain trusted omniscient accessors.
+
+### `Game.actions(seat=None, *, include_mana=False) -> list[GameAction]`
+
+Legal actions for the current decision. Duplicate simultaneous-decision entries are removed. Pass `seat` when more than one seat may act. Mana abilities are omitted unless `include_mana=True`.
 
 ### `Game.apply(actor: int, action, *, fast_forward=False) -> tuple[Game, ActionResult]`
 
@@ -128,6 +144,10 @@ Apply `action` as seat `actor` (trusted seat index, `0` / `1` / …).
 
 Clones this game, mutates the clone, and returns `(new_game, result)`. The
 receiver is left unchanged.
+
+### `Game.apply_current(action, *, fast_forward=False) -> tuple[Game, ActionResult]`
+
+Apply `action` as the single currently authorized seat. Raises `ValueError` if the game is over or more than one seat may act.
 
 `ActionResult` is native and frozen. Its `events`, `waiting_for`, and
 `log_entries` properties are converted to Python values on access. `to_dict()`
@@ -145,29 +165,9 @@ only legal action, stopping as soon as the player has a meaningful choice.
 
 Raises `ValueError` if the action is illegal for that actor.
 
-### `Game.choose_action(actor: int, *, difficulty="Medium", seed=None) -> GameAction | None`
-
-Pick an action for seat `actor` via [phase-ai](https://github.com/phase-rs/phase) (`choose_action`). Does not apply it; pass the result to `apply`.
-
-`difficulty` is one of `VeryEasy`, `Easy`, `Medium`, `Hard`, `VeryHard`, `CEDH`. Search uses the Native platform preset scaled for the current player count. `seed` is used only for this choice (default: the game's `rng_seed`); the live game RNG is not advanced.
-
-Returns `None` when the AI has no legal action.
-
-### `Game.choose_attackers(actor: int) -> list[int]`
-
-Attacker object IDs chosen by phase-ai combat heuristics.
-
-### `Game.choose_blockers(actor: int) -> list[tuple[int, int]]`
-
-Block assignments as `(blocker_id, attacker_id)` pairs. Attackers come from the current combat state (those attacking this seat or a planeswalker/battle they control). Empty when combat has not been declared.
-
-### `Game.evaluate_state(seat: int) -> float`
-
-Heuristic evaluation from `seat`'s perspective (higher is better). Uses learned phase-ai weights for the current turn (early T1–3, mid T4–7, late T8+).
-
 ### `Game.state() -> dict`
 
-Full persistence snapshot (same serde shape as the WASM export, including RNG high-water). Pass to `Engine.load_game`. This clones and serializes the whole `GameState`; it is the expensive path.
+Full trusted persistence snapshot (same serde shape as the WASM export, including RNG high-water and hidden zones). Pass to `Engine.load_game`. This clones and serializes the whole `GameState`; it is the expensive path.
 
 ### `Game.waiting_for() -> dict`
 
@@ -175,9 +175,9 @@ Current `WaitingFor` prompt (tagged JSON).
 
 ### `Game.priority_player() -> int`
 
-Seat that currently holds priority.
+Seat that currently holds priority. This is not a substitute for `acting_seats()`.
 
-### State inspection
+### Trusted state inspection
 
 - `game.turn` and `game.phase`
 - `game.player(seat)`
@@ -188,14 +188,39 @@ Seat that currently holds priority.
 - `game.stack()`
 - `game.object(object_id)`
 
-Zone methods return full serialized game objects rather than only object IDs.
+These methods can reveal hidden information. Zone methods return full serialized game objects rather than only object IDs.
+
+## `Agent`
+
+Built-in phase-ai baseline.
+
+```python
+from phase import Agent
+
+agent = Agent("Medium")
+action = agent.choose_action(game, seat)
+```
+
+- `Agent(difficulty="Medium")` — `VeryEasy`, `Easy`, `Medium`, `Hard`, `VeryHard`, `CEDH`
+- `choose_action(game, actor, *, seed=None)`
+- `choose_attackers(game, actor) -> list[int]`
+- `choose_blockers(game, actor) -> list[tuple[int, int]]`
+- `evaluate_state(game, seat) -> float`
+
+Search uses the Native platform preset scaled for the current player count.
+
+## `Env`
+
+Tiny self-play helper. `reset()` returns `(observation, legal_actions, acting_seats)`. `step(action_or_index, seat=None)` returns `(observation, legal_actions, acting_seats, reward, done)`. Reward is `+1` / `-1` / `0` from seat 0's perspective when the game ends.
+
+See [BOTS.md](BOTS.md).
 
 ## `GameAction`
 
 Frozen wrapper around the engine `GameAction` enum. Listing and applying actions copies the Rust value; it does not round-trip JSON.
 
 ```python
-action = game.actions()[0]
+action = game.actions(0)[0]
 action.kind          # e.g. "MulliganDecision", "PassPriority"
 game, result = game.apply(0, action)
 ```
@@ -205,17 +230,18 @@ game, result = game.apply(0, action)
 | `kind` | Variant name |
 | `to_dict()` | Tagged JSON dict (`{"type": "...", "data": ...}`). Use only when you need JSON |
 | `GameAction.from_dict(d)` | Build from that tagged dict |
-| `==` | Compares the underlying engine action |
+| `==` / `hash()` | Compares or hashes the underlying engine action |
 
 `repr` is `GameAction(<kind>)`.
 
 
 ## Errors
 
-Engine and decode failures surface as `ValueError` with a message (invalid action, unknown format, deck validation, empty library, restore failure, and so on).
+Engine and decode failures surface as `ValueError` with a message (invalid action, unknown format, unresolved card name, deck validation, empty library, restore failure, and so on).
 
 ## Notes
 
 - `actor` in `apply` is the seat submitting the action, not a value taken from the action payload.
-- Mana abilities are omitted from the flat `actions()` list (same as the engine `legal_actions` helper).
-- `Game.state()` / `load_game` are for save/restore. The hot loop is `actions()` → pick a `GameAction` → `apply`.
+- Mana abilities are omitted from the default `actions()` list (same as the engine `legal_actions` helper). `CastSpell` auto-pays unless a policy requests `include_mana=True`.
+- `Game.state()` / `load_game` are for save/restore. The hot loop is `acting_seats()` → `actions(seat)` → `apply`.
+- Train from `observation(seat)`, not from the trusted snapshot.

@@ -20,10 +20,12 @@
 //! resumed = engine.load_game(saved)
 //! ```
 
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use engine::ai_support::legal_actions;
+use engine::ai_support::{legal_actions, legal_actions_for_viewer};
 use engine::database::mtgjson::AtomicCard;
 use engine::database::synthesis::{
     build_oracle_face as engine_build_oracle_face,
@@ -31,14 +33,17 @@ use engine::database::synthesis::{
 };
 use engine::database::{CardDatabase, ComboTable};
 use engine::game::coverage::analyze_coverage;
+use engine::game::deck_validation::validate_player_deck_for_format;
+use engine::game::visibility::filter_state_for_viewer;
 use engine::game::{
-    apply, load_and_hydrate_decks, rehydrate_game_from_card_db, resolve_deck_list, start_game,
-    start_game_with_starting_player, DeckList, PlayerDeckList,
+    apply, apply_as_current, load_and_hydrate_decks, rehydrate_game_from_card_db,
+    resolve_deck_list, start_game, start_game_with_starting_player, DeckList, PlayerDeckList,
 };
 use engine::types::actions::{GameAction as EngineAction, GameActionKind};
 use engine::types::format::{FormatConfig, GameFormat};
 use engine::types::game_state::{
-    ActionResult as EngineActionResult, GameState, PersistedGameState, PersistedRestoreFinalization,
+    ActionResult as EngineActionResult, GameState, PersistedGameState,
+    PersistedRestoreFinalization, WaitingFor,
 };
 use engine::types::identifiers::ObjectId;
 use engine::types::match_config::MatchConfig;
@@ -102,6 +107,164 @@ fn player_or_err(state: &GameState, seat: u8) -> PyResult<()> {
     }
 }
 
+fn deck_card_names(deck: &PlayerDeckList) -> impl Iterator<Item = &String> {
+    deck.main_deck
+        .iter()
+        .chain(deck.sideboard.iter())
+        .chain(deck.commander.iter())
+        .chain(deck.companion.iter())
+        .chain(deck.attraction_deck.iter())
+        .chain(deck.planar_deck.iter())
+        .chain(deck.scheme_deck.iter())
+        .chain(deck.contraption_deck.iter())
+        .chain(deck.signature_spell.iter())
+}
+
+fn unresolved_deck_names(db: &CardDatabase, deck: &PlayerDeckList) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for name in deck_card_names(deck) {
+        if db.get_face_by_name(name).is_none() && seen.insert(name.to_ascii_lowercase()) {
+            missing.push(name.clone());
+        }
+    }
+    missing
+}
+
+fn validate_seat_deck(
+    db: &CardDatabase,
+    deck: &PlayerDeckList,
+    seat: &str,
+    format_config: &FormatConfig,
+    player_count: usize,
+    validate_deck: bool,
+) -> Result<(), String> {
+    let missing = unresolved_deck_names(db, deck);
+    if !missing.is_empty() {
+        return Err(format!(
+            "{seat} deck contains names the card database cannot resolve: {}",
+            missing.join(", ")
+        ));
+    }
+    if validate_deck {
+        validate_player_deck_for_format(db, deck.clone(), &[], format_config, None, player_count)
+            .map_err(|reasons| {
+            format!(
+                "{seat} deck is illegal for this format: {}",
+                reasons.join("; ")
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn dedup_actions(actions: Vec<EngineAction>) -> Vec<EngineAction> {
+    let mut unique = Vec::with_capacity(actions.len());
+    for action in actions {
+        if !unique.contains(&action) {
+            unique.push(action);
+        }
+    }
+    unique
+}
+
+fn collect_actions(
+    state: &GameState,
+    seat: Option<u8>,
+    include_mana: bool,
+) -> PyResult<Vec<EngineAction>> {
+    let (flat, grouped) = match seat {
+        Some(seat) => {
+            player_or_err(state, seat)?;
+            let (flat, _, grouped) = legal_actions_for_viewer(state, PlayerId(seat));
+            (flat, grouped)
+        }
+        None => {
+            let (flat, _, grouped) = if include_mana {
+                engine::ai_support::legal_actions_full(state)
+            } else {
+                (legal_actions(state), Default::default(), Default::default())
+            };
+            (flat, grouped)
+        }
+    };
+    let mut actions = flat;
+    if include_mana {
+        for grouped_actions in grouped.into_values() {
+            actions.extend(grouped_actions);
+        }
+    }
+    Ok(dedup_actions(actions))
+}
+
+fn acting_seats(state: &GameState) -> Vec<u32> {
+    state
+        .waiting_for
+        .acting_players()
+        .into_iter()
+        .map(|player| u32::from(player.0))
+        .collect()
+}
+
+fn game_winner(state: &GameState) -> Option<u8> {
+    if let WaitingFor::GameOver { winner } = &state.waiting_for {
+        return winner.map(|player| player.0);
+    }
+    let alive: Vec<u8> = state
+        .players
+        .iter()
+        .filter(|player| !player.is_eliminated)
+        .map(|player| player.id.0)
+        .collect();
+    if state.players.len() >= 2 && alive.len() == 1 {
+        Some(alive[0])
+    } else {
+        None
+    }
+}
+
+fn game_is_over(state: &GameState) -> bool {
+    matches!(state.waiting_for, WaitingFor::GameOver { .. }) || game_winner(state).is_some()
+}
+
+fn wrap_actions(actions: Vec<EngineAction>) -> Vec<GameAction> {
+    actions
+        .into_iter()
+        .map(|inner| GameAction { inner })
+        .collect()
+}
+
+fn finish_apply(
+    mut state: Box<GameState>,
+    mut result: EngineActionResult,
+    fast_forward: bool,
+) -> PyResult<(Game, ActionResult)> {
+    let mut fast_forwarded = 0;
+    if fast_forward {
+        loop {
+            let actions = legal_actions(&state);
+            if actions.len() != 1 || !matches!(actions[0], EngineAction::PassPriority) {
+                break;
+            }
+
+            let actor = state.priority_player;
+            let next = apply(&mut state, actor, EngineAction::PassPriority).map_err(py_err)?;
+            result.events.extend(next.events);
+            result.log_entries.extend(next.log_entries);
+            result.waiting_for = next.waiting_for;
+            fast_forwarded += 1;
+        }
+    }
+
+    Ok((
+        Game { state },
+        ActionResult {
+            inner: result,
+            fast_forwarded,
+        },
+    ))
+}
+
 /// Attackers currently attacking `player` (or a planeswalker/battle they control).
 fn attackers_against(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
     state
@@ -138,6 +301,7 @@ fn start_match(
     format_config: FormatConfig,
     match_config: MatchConfig,
     first_player: Option<u8>,
+    validate_deck: bool,
 ) -> Result<Box<GameState>, String> {
     let player_count = 2 + extra_players.len();
     if player_count > u8::MAX as usize {
@@ -146,6 +310,33 @@ fn start_match(
     let player_count_u8 = player_count as u8;
     format_config.validate_for_player_count(player_count_u8)?;
     format_config.reject_unimplemented_range_of_influence()?;
+
+    validate_seat_deck(
+        db,
+        &player,
+        "player",
+        &format_config,
+        player_count,
+        validate_deck,
+    )?;
+    validate_seat_deck(
+        db,
+        &opponent,
+        "opponent",
+        &format_config,
+        player_count,
+        validate_deck,
+    )?;
+    for (index, extra) in extra_players.iter().enumerate() {
+        validate_seat_deck(
+            db,
+            extra,
+            &format!("extra player {index}"),
+            &format_config,
+            player_count,
+            validate_deck,
+        )?;
+    }
 
     let deck_list = DeckList {
         player,
@@ -299,6 +490,9 @@ impl Engine {
     /// `player` / `opponent` / `extra_players` may be a list of card names
     /// (treated as the main deck) or a dict matching the engine `PlayerDeckList`
     /// (`main_deck`, `sideboard`, `commander`, ...).
+    ///
+    /// Unresolved card names always raise `ValueError`. Format deckbuilding
+    /// rules are not enforced unless `validate_deck=Ture`.
     #[pyo3(signature = (
         player,
         opponent,
@@ -308,7 +502,8 @@ impl Engine {
         format = "Standard",
         format_config = None,
         match_config = None,
-        first_player = None
+        first_player = None,
+        validate_deck = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new_game(
@@ -321,6 +516,7 @@ impl Engine {
         format_config: Option<Bound<'_, PyAny>>,
         match_config: Option<Bound<'_, PyAny>>,
         first_player: Option<u8>,
+        validate_deck: bool,
     ) -> PyResult<Game> {
         let player = parse_player_deck(&player)?;
         let opponent = parse_player_deck(&opponent)?;
@@ -346,6 +542,7 @@ impl Engine {
             format_config,
             match_config,
             first_player,
+            validate_deck,
         )
         .map_err(py_err)?;
         Ok(Game { state })
@@ -463,6 +660,15 @@ impl GameAction {
             .map(|other| other.inner == self.inner)
             .unwrap_or(false)
     }
+
+    fn __hash__(&self) -> isize {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        match serde_json::to_vec(&self.inner) {
+            Ok(bytes) => bytes.hash(&mut hasher),
+            Err(_) => format!("{:?}", self.inner).hash(&mut hasher),
+        }
+        hasher.finish() as isize
+    }
 }
 
 /// Native result of applying one or more actions.
@@ -523,14 +729,20 @@ struct Game {
 
 #[pymethods]
 impl Game {
-    /// Legal actions for the player currently expected to act.
+    /// Legal actions for the current decision.
     ///
-    /// Returns [`GameAction`] objects. Pass one back to [`Game::apply`].
-    fn actions(&self) -> Vec<GameAction> {
-        legal_actions(&self.state)
-            .into_iter()
-            .map(|inner| GameAction { inner })
-            .collect()
+    /// When `seat` is omitted, returns the engine's flat action list for the
+    /// current prompt, with duplicate simultaneous-decision entries removed.
+    /// Pass `seat` to get that viewer's legal actions, which is required when
+    /// more than one seat may act. Mana abilities are omitted unless
+    /// `include_mana=True`.
+    #[pyo3(signature = (seat = None, *, include_mana = false))]
+    fn actions(&self, seat: Option<u8>, include_mana: bool) -> PyResult<Vec<GameAction>> {
+        Ok(wrap_actions(collect_actions(
+            &self.state,
+            seat,
+            include_mana,
+        )?))
     }
 
     /// Apply `action` as `actor` (seat index).
@@ -547,39 +759,79 @@ impl Game {
         action: GameAction,
         fast_forward: bool,
     ) -> PyResult<(Game, ActionResult)> {
-        let action = action.inner;
         let mut state = self.state.clone();
-        let mut result: EngineActionResult =
-            apply(&mut state, PlayerId(actor), action).map_err(py_err)?;
-        let mut fast_forwarded = 0;
+        let result = apply(&mut state, PlayerId(actor), action.inner).map_err(py_err)?;
+        finish_apply(state, result, fast_forward)
+    }
 
-        if fast_forward {
-            loop {
-                let actions = legal_actions(&state);
-                if actions.len() != 1 || !matches!(actions[0], EngineAction::PassPriority) {
-                    break;
-                }
-
-                let actor = state.priority_player;
-                let next = apply(&mut state, actor, EngineAction::PassPriority).map_err(py_err)?;
-                result.events.extend(next.events);
-                result.log_entries.extend(next.log_entries);
-                result.waiting_for = next.waiting_for;
-                fast_forwarded += 1;
-            }
+    /// Apply `action` as the single currently authorized seat.
+    ///
+    /// Raises `ValueError` when the game is over or more than one seat may act.
+    /// Use [`Game::apply`] with an explicit seat for simultaneous decisions.
+    #[pyo3(signature = (action, *, fast_forward = false))]
+    fn apply_current(
+        &self,
+        action: GameAction,
+        fast_forward: bool,
+    ) -> PyResult<(Game, ActionResult)> {
+        let seats = acting_seats(&self.state);
+        if seats.len() != 1 {
+            return Err(py_err(format!(
+                "apply_current requires exactly one acting seat, got {seats:?}"
+            )));
         }
+        let mut state = self.state.clone();
+        let result = apply_as_current(&mut state, action.inner).map_err(py_err)?;
+        finish_apply(state, result, fast_forward)
+    }
 
-        Ok((
-            Game { state },
-            ActionResult {
-                inner: result,
-                fast_forwarded,
-            },
-        ))
+    /// Independent clone of this game. Prefer this over `state()` / `load_game`.
+    fn clone(&self) -> Game {
+        Game {
+            state: self.state.clone(),
+        }
+    }
+
+    /// Seats currently authorized to submit an action.
+    fn acting_seats(&self) -> Vec<u32> {
+        acting_seats(&self.state)
+    }
+
+    /// Whether the match has a winner or reached `GameOver`.
+    fn is_over(&self) -> bool {
+        game_is_over(&self.state)
+    }
+
+    /// Winning seat, or `None` if the game is unfinished or a draw.
+    fn winner(&self) -> Option<u8> {
+        game_winner(&self.state)
+    }
+
+    /// Seat-filtered observation for training and play.
+    ///
+    /// Hidden zones the seat cannot see are redacted. The trusted accessors
+    /// (`state`, `player`, `hand`, `object`) still expose the full game.
+    fn observation<'py>(&self, py: Python<'py>, seat: u8) -> PyResult<Bound<'py, PyAny>> {
+        player_or_err(&self.state, seat)?;
+        let filtered = filter_state_for_viewer(&self.state, PlayerId(seat));
+        let payload = serde_json::json!({
+            "seat": seat,
+            "acting_seats": acting_seats(&self.state),
+            "is_over": game_is_over(&self.state),
+            "winner": game_winner(&self.state),
+            "turn": self.state.turn_number,
+            "phase": format!("{:?}", self.state.phase),
+            "waiting_for": self.state.waiting_for,
+            "priority_player": self.state.priority_player.0,
+            "state": filtered,
+        });
+        to_py(py, &payload)
     }
 
     /// Full persisted `GameState` as a Python dict (same serde shape as WASM export).
     ///
+    /// This snapshot is trusted and omniscient: it includes hidden zones and
+    /// library order. Use [`Game::observation`] for a seat-legal view.
     /// Pass the result to [`Engine::load_game`] to resume from this snapshot.
     fn state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         to_py(py, &snapshot_state(&mut self.state))
@@ -607,7 +859,10 @@ impl Game {
         format!("{:?}", self.state.phase)
     }
 
-    /// Public player state for `seat`.
+    /// Trusted player state for `seat`, including hidden hand and library order.
+    ///
+    /// This is an omniscient debug accessor. Training code should use
+    /// [`Game::observation`].
     fn player<'py>(&self, py: Python<'py>, seat: u8) -> PyResult<Bound<'py, PyAny>> {
         let player = self
             .state
@@ -617,7 +872,7 @@ impl Game {
         to_py(py, player)
     }
 
-    /// Objects currently on the battlefield.
+    /// Trusted battlefield objects, including identities hidden from a seat.
     fn battlefield<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let objects: Vec<_> = self
             .state
@@ -628,7 +883,7 @@ impl Game {
         to_py(py, &objects)
     }
 
-    /// Objects in `seat`'s hand.
+    /// Trusted objects in `seat`'s hand, including an opponent's hidden cards.
     fn hand<'py>(&self, py: Python<'py>, seat: u8) -> PyResult<Bound<'py, PyAny>> {
         // TODO expose Card class and return list of Cards
         let player = self
@@ -675,7 +930,7 @@ impl Game {
         to_py(py, &self.state.stack)
     }
 
-    /// Look up one game object by its numeric object ID.
+    /// Trusted lookup of one game object by numeric ID, including hidden zones.
     fn object<'py>(&self, py: Python<'py>, object_id: u64) -> PyResult<Bound<'py, PyAny>> {
         let object = self
             .state
@@ -696,7 +951,14 @@ impl Game {
 /// phase-ai decision maker for a fixed difficulty preset.
 #[pyclass(module = "phase")]
 struct Agent {
-    config: AiConfig,
+    difficulty: AiDifficulty,
+}
+
+impl Agent {
+    fn config_for(&self, game: &Game) -> AiConfig {
+        let player_count = u8::try_from(game.state.players.len()).unwrap_or(u8::MAX);
+        create_config_for_players(self.difficulty, Platform::Native, player_count)
+    }
 }
 
 #[pymethods]
@@ -706,22 +968,28 @@ impl Agent {
     #[new]
     #[pyo3(signature = (difficulty = "Medium"))]
     fn new(difficulty: &str) -> PyResult<Self> {
-        let difficulty = parse_difficulty(difficulty)?;
-        let config = create_config_for_players(difficulty, Platform::Native, 2);
-        Ok(Self { config })
+        Ok(Self {
+            difficulty: parse_difficulty(difficulty)?,
+        })
     }
 
     /// Choose an action for `actor` using the phase-ai search / heuristics.
+    ///
+    /// `seed` is used only for this choice (default: the game's `rng_seed`).
+    #[pyo3(signature = (game, actor, *, seed = None))]
     fn choose_action(
         &self,
         py: Python<'_>,
         game: &Game,
         actor: u8,
+        seed: Option<u64>,
     ) -> PyResult<Option<GameAction>> {
         player_or_err(&game.state, actor)?;
+        let config = self.config_for(game);
+        let rng_seed = seed.unwrap_or(game.state.rng_seed);
         let action = py.detach(|| {
-            let mut rng = StdRng::seed_from_u64(game.state.rng_seed);
-            ai_choose_action(&game.state, PlayerId(actor), &self.config, &mut rng)
+            let mut rng = StdRng::seed_from_u64(rng_seed);
+            ai_choose_action(&game.state, PlayerId(actor), &config, &mut rng)
         });
         Ok(action.map(|inner| GameAction { inner }))
     }
@@ -729,20 +997,19 @@ impl Agent {
     /// Choose attackers for `actor` (object IDs).
     fn choose_attackers(&self, game: &Game, actor: u8) -> PyResult<Vec<u64>> {
         player_or_err(&game.state, actor)?;
-        Ok(
-            choose_attackers_with_targets_with_profile(
-                &game.state,
-                PlayerId(actor),
-                &self.config.profile,
-                CombatLookahead::from_config(&self.config),
-                None,
-                None,
-                None,
-            )
-            .into_iter()
-            .map(|(id, _)| id.0)
-            .collect(),
+        let config = self.config_for(game);
+        Ok(choose_attackers_with_targets_with_profile(
+            &game.state,
+            PlayerId(actor),
+            &config.profile,
+            CombatLookahead::from_config(&config),
+            None,
+            None,
+            None,
         )
+        .into_iter()
+        .map(|(id, _)| id.0)
+        .collect())
     }
 
     /// Choose blocker assignments for `actor`.
@@ -752,18 +1019,15 @@ impl Agent {
     /// `(blocker_id, attacker_id)` pairs.
     fn choose_blockers(&self, game: &Game, actor: u8) -> PyResult<Vec<(u64, u64)>> {
         player_or_err(&game.state, actor)?;
+        let config = self.config_for(game);
         let player = PlayerId(actor);
         let attacker_ids = attackers_against(&game.state, player);
-        Ok(choose_blockers_with_profile(
-            &game.state,
-            player,
-            &attacker_ids,
-            &self.config.profile,
-            None,
+        Ok(
+            choose_blockers_with_profile(&game.state, player, &attacker_ids, &config.profile, None)
+                .into_iter()
+                .map(|(blocker, attacker)| (blocker.0, attacker.0))
+                .collect(),
         )
-        .into_iter()
-        .map(|(blocker, attacker)| (blocker.0, attacker.0))
-        .collect())
     }
 
     /// Heuristic board evaluation from `seat`'s perspective (higher is better).
@@ -775,7 +1039,7 @@ impl Agent {
     }
 
     fn __repr__(&self) -> String {
-        format!("Agent(difficulty={:?})", self.config.difficulty)
+        format!("Agent(difficulty={:?})", self.difficulty)
     }
 }
 
@@ -818,6 +1082,7 @@ mod tests {
             FormatConfig::standard(),
             MatchConfig::default(),
             Some(0),
+            true,
         )
         .expect("forest game starts");
 
@@ -843,6 +1108,7 @@ mod tests {
             FormatConfig::standard(),
             MatchConfig::default(),
             Some(0),
+            true,
         )
         .expect("forest game starts");
         let first = legal_actions(&state)[0].clone();
@@ -885,6 +1151,7 @@ mod tests {
             FormatConfig::standard(),
             MatchConfig::default(),
             Some(0),
+            true,
         )
         .expect("forest game starts");
 
@@ -894,11 +1161,7 @@ mod tests {
         assert!(action.is_some(), "AI should pick an action at game start");
 
         let weight_set = EvalWeightSet::learned();
-        let score = ai_evaluate_state(
-            &state,
-            PlayerId(0),
-            weight_set.for_turn(state.turn_number),
-        );
+        let score = ai_evaluate_state(&state, PlayerId(0), weight_set.for_turn(state.turn_number));
         assert!(score.is_finite());
 
         let _ = choose_attackers_with_targets_with_profile(
@@ -911,13 +1174,78 @@ mod tests {
             None,
         );
         let attacker_ids = attackers_against(&state, PlayerId(0));
-        let blockers = choose_blockers_with_profile(
-            &state,
-            PlayerId(0),
-            &attacker_ids,
-            &config.profile,
-            None,
-        );
+        let blockers =
+            choose_blockers_with_profile(&state, PlayerId(0), &attacker_ids, &config.profile, None);
         assert!(blockers.is_empty());
+    }
+
+    #[test]
+    fn unknown_card_names_are_rejected() {
+        let db = forest_db();
+        let mut deck = sixty_forests();
+        deck.main_deck[0] = "NotACard".to_string();
+        let error = start_match(
+            &db,
+            deck,
+            sixty_forests(),
+            Vec::new(),
+            1,
+            FormatConfig::standard(),
+            MatchConfig::default(),
+            Some(0),
+            true,
+        )
+        .expect_err("unknown names must fail closed");
+        assert!(error.contains("NotACard"), "{error}");
+    }
+
+    #[test]
+    fn short_standard_decks_are_rejected() {
+        let db = forest_db();
+        let short = PlayerDeckList {
+            main_deck: vec!["Forest".to_string(); 7],
+            ..PlayerDeckList::default()
+        };
+        let error = start_match(
+            &db,
+            short.clone(),
+            short,
+            Vec::new(),
+            1,
+            FormatConfig::standard(),
+            MatchConfig::default(),
+            Some(0),
+            true,
+        )
+        .expect_err("short decks must fail format validation");
+        assert!(
+            error.contains("illegal for this format"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn opening_actions_are_deduplicated() {
+        let db = forest_db();
+        let state = start_match(
+            &db,
+            sixty_forests(),
+            sixty_forests(),
+            Vec::new(),
+            1,
+            FormatConfig::standard(),
+            MatchConfig::default(),
+            Some(0),
+            true,
+        )
+        .expect("forest game starts");
+        let actions = dedup_actions(legal_actions(&state));
+        let unique: HashSet<String> = actions
+            .iter()
+            .map(|action| serde_json::to_string(action).unwrap())
+            .collect();
+        assert_eq!(unique.len(), actions.len());
+        assert_eq!(acting_seats(&state), vec![0, 1]);
+        assert!(!game_is_over(&state));
     }
 }

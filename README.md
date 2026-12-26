@@ -3,7 +3,7 @@
 Unofficial Python bindings for the [phase.rs](https://github.com/phase-rs/phase) Magic: The Gathering rules engine.
 
 ```python
-from phase import Engine, Game, GameAction
+from phase import Engine, Game, GameAction, Env
 ```
 
 Install from PyPI (prebuilt wheels; no Rust toolchain required):
@@ -33,11 +33,13 @@ If `AtomicCards.json.gz` is missing, `phase-gen` downloads it from [MTGJSON](htt
 phase-gen -i AtomicCards.json.gz -o card-data.json
 ```
 
-You can generate a `card-data.json` for single set with
+You can generate a `card-data.json` for a single set with
 
 ```bash
 phase-gen -i HOB.json -o card-data.json
 ```
+
+Regenerate card data after upgrading this package so format legalities are present. `new_game` rejects unresolved names and, by default, decks that are illegal for the chosen format.
 
 A hosted snapshot is available at https://data.phase-rs.dev/card-data.json.
 
@@ -46,6 +48,8 @@ A hosted snapshot is available at https://data.phase-rs.dev/card-data.json.
 ```bash
 phase-coverage card-data.json
 ```
+
+Train and evaluate bots on a coverage-checked pool. Unsupported cards can enter a library and then fail to play as printed.
 
 ## Quick start
 
@@ -60,20 +64,22 @@ game = engine.new_game(
     first_player=0,
 )
 
-actions = game.actions()
-game, result = game.apply(0, actions[0])
+seat = game.acting_seats()[0]
+actions = game.actions(seat)
+game, result = game.apply(seat, actions[0])
 ```
 
-See [API.md](API.md) for the full Python API.
+For bot loops, use `phase.Env` and `game.observation(seat)`. See [API.md](API.md) and [BOTS.md](BOTS.md).
 
 ## Develop from source
 
-Requires Rust (see `rust-toolchain.toml`) and Python 3.10+.
+Requires Rust (see `rust-toolchain.toml`) and Python 3.11+.
 
 ```bash
 uv venv && source .venv/bin/activate
 uv pip install maturin
 maturin develop --generate-stubs
+python -m unittest tests.test_bindings
 ```
 
 ## License
