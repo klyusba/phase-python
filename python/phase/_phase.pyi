@@ -162,6 +162,13 @@ class Game:
         """
         Independent clone of this game. Prefer this over `state()` / `load_game`.
         """
+    def compact_observation(self, /, seat: int) -> Any:
+        """
+        Compact seat-legal observation for bots.
+        
+        Built in Rust from the viewer-filtered state. Includes public zones,
+        own hand names, mana, stack, combat, and the current prompt.
+        """
     def exile(self, /) -> Any:
         """
         Objects in exile.
@@ -268,7 +275,7 @@ class GameAction:
         """
     def to_dict(self, /) -> Any:
         """
-        Tagged JSON dict.
+        Tagged dict matching the engine `GameAction` serde shape.
         """
 
 def build_oracle_face(mtgjson: Any, oracle_id: str |None) -> Any:

@@ -66,7 +66,7 @@ Number of card faces in the loaded database.
 
 Per-card coverage results from the engine analyzer.
 
-### `Engine.new_game(player, opponent, *, extra_players=None, seed=42, format="Standard", format_config=None, match_config=None, first_player=None, validate_deck=True) -> Game`
+### `Engine.new_game(player, opponent, *, extra_players=None, seed=42, format="Standard", format_config=None, match_config=None, first_player=None, validate_deck=False) -> Game`
 
 Start a match: resolve decks against the card database, hydrate libraries, then run `start_game` (or `start_game_with_starting_player` if `first_player` is set).
 
@@ -89,7 +89,7 @@ Start a match: resolve decks against the card database, hydrate libraries, then 
 | `signature_spell` | `[]` |
 | `bracket_tier` | engine default (`Core`) |
 
-Seat 0 is `player`, seat 1 is `opponent`, further seats are `extra_players` (player count is `2 + len(extra_players)`). Unresolved card names raise `ValueError`. Format deckbuilding rules are enforced unless `validate_deck=False`.
+Seat 0 is `player`, seat 1 is `opponent`, further seats are `extra_players` (player count is `2 + len(extra_players)`). Unresolved card names raise `ValueError`. Format deckbuilding rules are not enforced unless `validate_deck=True`.
 
 **Keyword arguments**
 
@@ -100,7 +100,7 @@ Seat 0 is `player`, seat 1 is `opponent`, further seats are `extra_players` (pla
 | `format_config` | Optional dict matching engine `FormatConfig` (overrides `format`) |
 | `match_config` | Optional dict matching engine `MatchConfig` |
 | `first_player` | Optional seat index. If set, skip the CR 103.1 die roll and start that player |
-| `validate_deck` | Enforce format deckbuilding rules (default `True`) |
+| `validate_deck` | Enforce format deckbuilding rules (default `False`) |
 
 `format` strings are the serde names of `GameFormat`: `Standard`, `Limited`, `Commander`, `Pioneer`, `Modern`, `Premodern`, `Legacy`, `Vintage`, `Historic`, `Timeless`, `Pauper`, `PauperCommander`, `DuelCommander`, `TinyLeaders`, `Oathbreaker`, `Brawl`, `HistoricBrawl`, `FreeForAll`, `TwoHeadedGiant`, `Archenemy`, `Planechase`, `Momir`.
 
@@ -129,8 +129,11 @@ A live match. The engine `GameState` is held in Rust; only snapshots and prompts
 - `game.winner() -> int | None`
 - `game.clone() -> Game` — independent copy; prefer this over save/restore
 - `game.observation(seat) -> dict` — viewer-filtered state for that seat
+- `game.compact_observation(seat) -> dict` — compact seat-legal view for bots
 
-`observation` is the training view. `state()`, `player()`, `hand()`, and `object()` remain trusted omniscient accessors.
+`observation` and `compact_observation` are the training views. `state()`, `player()`, `hand()`, and `object()` remain trusted omniscient accessors.
+
+Python values are converted directly from the engine types. Card-data files and `load_game` JSON strings still use JSON. Integer map keys such as object IDs stay integers in these dicts; `load_game` accepts both integer and string keys.
 
 ### `Game.actions(seat=None, *, include_mana=False) -> list[GameAction]`
 
@@ -169,9 +172,21 @@ Raises `ValueError` if the action is illegal for that actor.
 
 Full trusted persistence snapshot (same serde shape as the WASM export, including RNG high-water and hidden zones). Pass to `Engine.load_game`. This clones and serializes the whole `GameState`; it is the expensive path.
 
+### `Game.compact_observation(seat) -> dict`
+
+Seat-legal compact view built in Rust from the viewer-filtered state:
+
+- acting seats, winner, turn, phase, priority, active player
+- full `waiting_for` prompt
+- per-player life, poison, energy, zone counts, mana, own hand names, graveyard names
+- battlefield permanents with controller, tapped, P/T, damage, summoning sickness, counters
+- stack entries, exile names, and combat attackers/blockers
+
+Opponent hand names and library order stay hidden.
+
 ### `Game.waiting_for() -> dict`
 
-Current `WaitingFor` prompt (tagged JSON).
+Current `WaitingFor` prompt as a Python dict.
 
 ### `Game.priority_player() -> int`
 
@@ -188,7 +203,7 @@ Seat that currently holds priority. This is not a substitute for `acting_seats()
 - `game.stack()`
 - `game.object(object_id)`
 
-These methods can reveal hidden information. Zone methods return full serialized game objects rather than only object IDs.
+These methods can reveal hidden information. Zone methods return full game objects as Python dicts rather than only object IDs.
 
 ## `Agent`
 
@@ -228,7 +243,7 @@ game, result = game.apply(0, action)
 | Member | Meaning |
 | --- | --- |
 | `kind` | Variant name |
-| `to_dict()` | Tagged JSON dict (`{"type": "...", "data": ...}`). Use only when you need JSON |
+| `to_dict()` | Tagged dict (`{"type": "...", "data": ...}`) |
 | `GameAction.from_dict(d)` | Build from that tagged dict |
 | `==` / `hash()` | Compares or hashes the underlying engine action |
 

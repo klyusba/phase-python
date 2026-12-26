@@ -58,28 +58,86 @@ use phase_ai::{
 };
 use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyList, PyString, PyTuple};
+use pythonize::{depythonize, pythonize};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+mod observe;
+
 fn py_err(message: impl ToString) -> PyErr {
     PyValueError::new_err(message.to_string())
 }
 
-fn to_py<'py, T: Serialize>(py: Python<'py>, value: &T) -> PyResult<Bound<'py, PyAny>> {
-    let json = serde_json::to_string(value).map_err(py_err)?;
-    py.import("json")?.call_method1("loads", (json,))
+pub(crate) fn to_py<'py, T: Serialize>(py: Python<'py>, value: &T) -> PyResult<Bound<'py, PyAny>> {
+    pythonize(py, value).map_err(py_err)
 }
 
 fn from_py<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
-    let json: String = value
-        .py()
-        .import("json")?
-        .call_method1("dumps", (value,))?
-        .extract()?;
-    serde_json::from_str(&json).map_err(py_err)
+    depythonize(value).map_err(py_err)
+}
+
+fn py_to_json_value(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    if value.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(boolean) = value.cast::<PyBool>() {
+        return Ok(serde_json::Value::Bool(boolean.is_true()));
+    }
+    if let Ok(integer) = value.extract::<i64>() {
+        return Ok(serde_json::Value::Number(integer.into()));
+    }
+    if let Ok(integer) = value.extract::<u64>() {
+        return Ok(serde_json::Value::Number(integer.into()));
+    }
+    if value.cast::<PyFloat>().is_ok() {
+        let number = value.extract::<f64>()?;
+        return serde_json::Number::from_f64(number)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| py_err("non-finite float cannot be restored"));
+    }
+    if let Ok(text) = value.cast::<PyString>() {
+        return Ok(serde_json::Value::String(text.to_str()?.to_string()));
+    }
+    if let Ok(list) = value.cast::<PyList>() {
+        let mut items = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            items.push(py_to_json_value(&item)?);
+        }
+        return Ok(serde_json::Value::Array(items));
+    }
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        let mut items = Vec::with_capacity(tuple.len());
+        for item in tuple.iter() {
+            items.push(py_to_json_value(&item)?);
+        }
+        return Ok(serde_json::Value::Array(items));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let mut map = serde_json::Map::new();
+        for (key, item) in dict.iter() {
+            let key = if let Ok(text) = key.extract::<String>() {
+                text
+            } else if let Ok(integer) = key.extract::<u64>() {
+                integer.to_string()
+            } else if let Ok(integer) = key.extract::<i64>() {
+                integer.to_string()
+            } else {
+                return Err(py_err(format!(
+                    "object keys must be strings or integers, got {}",
+                    key.get_type().name()?
+                )));
+            };
+            map.insert(key, py_to_json_value(&item)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    Err(py_err(format!(
+        "unsupported Python value for restore: {}",
+        value.get_type().name()?
+    )))
 }
 
 fn parse_format(name: &str) -> PyResult<GameFormat> {
@@ -99,7 +157,7 @@ fn parse_difficulty(name: &str) -> PyResult<AiDifficulty> {
     }
 }
 
-fn player_or_err(state: &GameState, seat: u8) -> PyResult<()> {
+pub(crate) fn player_or_err(state: &GameState, seat: u8) -> PyResult<()> {
     if (seat as usize) < state.players.len() {
         Ok(())
     } else {
@@ -197,7 +255,7 @@ fn collect_actions(
     Ok(dedup_actions(actions))
 }
 
-fn acting_seats(state: &GameState) -> Vec<u32> {
+pub(crate) fn acting_seats(state: &GameState) -> Vec<u32> {
     state
         .waiting_for
         .acting_players()
@@ -206,7 +264,7 @@ fn acting_seats(state: &GameState) -> Vec<u32> {
         .collect()
 }
 
-fn game_winner(state: &GameState) -> Option<u8> {
+pub(crate) fn game_winner(state: &GameState) -> Option<u8> {
     if let WaitingFor::GameOver { winner } = &state.waiting_for {
         return winner.map(|player| player.0);
     }
@@ -223,7 +281,7 @@ fn game_winner(state: &GameState) -> Option<u8> {
     }
 }
 
-fn game_is_over(state: &GameState) -> bool {
+pub(crate) fn game_is_over(state: &GameState) -> bool {
     matches!(state.waiting_for, WaitingFor::GameOver { .. }) || game_winner(state).is_some()
 }
 
@@ -404,7 +462,7 @@ fn parse_state_value(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
     if let Ok(json) = value.extract::<String>() {
         return serde_json::from_str(&json).map_err(py_err);
     }
-    from_py(value)
+    py_to_json_value(value)
 }
 
 fn action_kind(action: &EngineAction) -> String {
@@ -421,6 +479,28 @@ fn action_data_json(action: &EngineAction) -> PyResult<serde_json::Value> {
         serde_json::Value::Object(mut map) => map.remove("data").unwrap_or(serde_json::Value::Null),
         other => other,
     })
+}
+
+fn action_data_py<'py>(py: Python<'py>, action: &EngineAction) -> PyResult<Bound<'py, PyAny>> {
+    let tagged = to_py(py, action)?;
+    let dict = tagged.cast::<PyDict>()?;
+    match dict.get_item("data")? {
+        Some(data) => Ok(data),
+        None => Ok(py.None().into_bound(py)),
+    }
+}
+
+#[derive(Serialize)]
+struct ObservationPayload {
+    seat: u8,
+    acting_seats: Vec<u32>,
+    is_over: bool,
+    winner: Option<u8>,
+    turn: u32,
+    phase: String,
+    waiting_for: WaitingFor,
+    priority_player: u8,
+    state: GameState,
 }
 
 /// Build a `CardFace` from MTGJSON atomic card data.
@@ -589,7 +669,7 @@ impl GameAction {
     /// also available as attributes (`action.object_id`) for debugger inspection.
     #[getter]
     fn data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        to_py(py, &action_data_json(&self.inner)?)
+        action_data_py(py, &self.inner)
     }
 
     /// Flattened view of `kind` plus payload fields. Debuggers that inspect
@@ -598,30 +678,28 @@ impl GameAction {
     fn __dict__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         dict.set_item("kind", action_kind(&self.inner))?;
-        match action_data_json(&self.inner)? {
-            serde_json::Value::Object(map) => {
-                for (key, value) in map {
-                    dict.set_item(key, to_py(py, &value)?)?;
-                }
+        let data = action_data_py(py, &self.inner)?;
+        if let Ok(payload) = data.cast::<PyDict>() {
+            for (key, value) in payload.iter() {
+                dict.set_item(key, value)?;
             }
-            serde_json::Value::Null => {}
-            other => {
-                dict.set_item("data", to_py(py, &other)?)?;
-            }
+        } else if !data.is_none() {
+            dict.set_item("data", data)?;
         }
         Ok(dict)
     }
 
-    /// Tagged JSON dict.
+    /// Tagged dict matching the engine `GameAction` serde shape.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         to_py(py, &self.inner)
     }
 
     fn __getattr__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
         if !name.starts_with('_') {
-            if let serde_json::Value::Object(map) = action_data_json(&self.inner)? {
-                if let Some(value) = map.get(name) {
-                    return to_py(py, value);
+            let data = action_data_py(py, &self.inner)?;
+            if let Ok(payload) = data.cast::<PyDict>() {
+                if let Some(value) = payload.get_item(name)? {
+                    return Ok(value);
                 }
             }
         }
@@ -630,15 +708,18 @@ impl GameAction {
         )))
     }
 
-    fn __dir__(&self) -> PyResult<Vec<String>> {
+    fn __dir__<'py>(&self, py: Python<'py>) -> PyResult<Vec<String>> {
         let mut names = vec![
             "kind".to_string(),
             "data".to_string(),
             "from_dict".to_string(),
             "to_dict".to_string(),
         ];
-        if let serde_json::Value::Object(map) = action_data_json(&self.inner)? {
-            names.extend(map.keys().cloned());
+        let data = action_data_py(py, &self.inner)?;
+        if let Ok(payload) = data.cast::<PyDict>() {
+            for key in payload.keys().iter() {
+                names.push(key.extract()?);
+            }
         }
         names.sort();
         names.dedup();
@@ -814,18 +895,26 @@ impl Game {
     fn observation<'py>(&self, py: Python<'py>, seat: u8) -> PyResult<Bound<'py, PyAny>> {
         player_or_err(&self.state, seat)?;
         let filtered = filter_state_for_viewer(&self.state, PlayerId(seat));
-        let payload = serde_json::json!({
-            "seat": seat,
-            "acting_seats": acting_seats(&self.state),
-            "is_over": game_is_over(&self.state),
-            "winner": game_winner(&self.state),
-            "turn": self.state.turn_number,
-            "phase": format!("{:?}", self.state.phase),
-            "waiting_for": self.state.waiting_for,
-            "priority_player": self.state.priority_player.0,
-            "state": filtered,
-        });
+        let payload = ObservationPayload {
+            seat,
+            acting_seats: acting_seats(&self.state),
+            is_over: game_is_over(&self.state),
+            winner: game_winner(&self.state),
+            turn: self.state.turn_number,
+            phase: format!("{:?}", self.state.phase),
+            waiting_for: filtered.waiting_for.clone(),
+            priority_player: self.state.priority_player.0,
+            state: filtered,
+        };
         to_py(py, &payload)
+    }
+
+    /// Compact seat-legal observation for bots.
+    ///
+    /// Built in Rust from the viewer-filtered state. Includes public zones,
+    /// own hand names, mana, stack, combat, and the current prompt.
+    fn compact_observation<'py>(&self, py: Python<'py>, seat: u8) -> PyResult<Bound<'py, PyAny>> {
+        observe::compact_observation(py, &self.state, seat)
     }
 
     /// Full persisted `GameState` as a Python dict (same serde shape as WASM export).

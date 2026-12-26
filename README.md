@@ -69,7 +69,7 @@ actions = game.actions(seat)
 game, result = game.apply(seat, actions[0])
 ```
 
-For bot loops, use `phase.Env` and `game.observation(seat)`. See [API.md](API.md) and [BOTS.md](BOTS.md).
+For bot loops, use `phase.Env` and `game.compact_observation(seat)`. See [API.md](API.md) and [BOTS.md](BOTS.md).
 
 ## Develop from source
 
