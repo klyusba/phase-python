@@ -54,6 +54,16 @@ def attach_legalities(entry: dict, source: dict) -> dict:
     return entry
 
 
+def attach_export_fields(entry: dict, source: dict) -> dict:
+    legalities = source.get("legalities")
+    if legalities and not entry.get("legalities"):
+        entry["legalities"] = dict(legalities)
+    rarity = source.get("rarity")
+    if rarity and not entry.get("rarity"):
+        entry["rarity"] = str(rarity).lower()
+    return entry
+
+
 def insert_face(result: dict, entry: dict) -> None:
     key = entry['name'].lower()
     existing = result.get(key)
@@ -117,7 +127,7 @@ def process_group(cards: list, result: dict) -> None:
 
     if len(faces) == 1:
         source = faces[0]
-        face = attach_legalities(build_oracle_face(source, oracle_id(source)), source)
+        face = attach_export_fields(build_oracle_face(source, oracle_id(source)), source)
         insert_face(result, face)
         return
 
@@ -135,7 +145,7 @@ def process_group(cards: list, result: dict) -> None:
         for idx, face in enumerate([face_a, face_b]):
             insert_face(
                 result,
-                attach_legalities(
+                attach_export_fields(
                     make_entry(
                         face,
                         layout=layout_str,
@@ -149,7 +159,7 @@ def process_group(cards: list, result: dict) -> None:
     if all(f.get("layout", "normal") not in MULTI_LAYOUTS for f in faces):
         # name collisions
         source = max(faces, key=legality_score)
-        face = attach_legalities(build_oracle_face(source, oracle_id(source)), source)
+        face = attach_export_fields(build_oracle_face(source, oracle_id(source)), source)
         insert_face(result, face)
 
 
@@ -219,6 +229,7 @@ def scryfall_face_to_atomic(
         "supertypes": supertypes,
         "keywords": list(keywords) if keywords else None,
         "legalities": dict(card.get("legalities") or {}),
+        "rarity": _optional_str(card.get("rarity")),
         "isFunny": is_funny,
         "identifiers": {
             "scryfallId": card.get("id"),
